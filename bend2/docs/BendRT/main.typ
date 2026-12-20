@@ -446,8 +446,9 @@ round's frontier. This is the bulk-synchronous rhythm
 @valiant1990: bursts of exponential fork, then deep sequential focus,
 then the next wave.
 
-The host pool is up to 128 threads, which claim rows by one fetch-add
-and meet at one barrier per turn; it opens at a program's first fork.
+The host pool grows on demand to at most 128 threads. Each turn counts
+nonempty claims up to that limit, including the caller. Threads claim
+work by fetch-add and meet at one barrier per turn.
 The GPU runs a grow as a dispatch of 128 groups (seeded by one group
 while $f < 128$) and a work as one thread per lane; between dispatches
 the host only reads $f$. After a grow from $f < 128$, a lane drains its
