@@ -3405,9 +3405,8 @@ static u32    KEEP_WORDS;
 static u32    CUBE_LOG = 7;
 static u32    bank_lock;
 
-static u32             pool_size;
-static u32             pool_row;
-static u32             pool_done;
+static u32             pool_size, pool_row, pool_rows, pool_step;
+static u32             pool_width, pool_busy;
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  pool_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t  pool_join = PTHREAD_COND_INITIALIZER;
@@ -4719,73 +4718,50 @@ static Term* pool_stack(void) {
   return (Term*)p;
 }
 
-// A wait yields a while before it sleeps, so a short turn pays no wake.
+// A grow claims a whole row (step 1); a drain splits it into at least
+// CUBE_T / LINE claims. Count and run the same groups of rings.
+#define POOL_RINGS(r, step) \
+  for (u32 b = r / step * CUBE_T, rg = b + r % step; \
+       rg < b + CUBE_T; rg += step)
 
-#define POOL_WAIT(c, cv) \
-  for (u32 s = 0; s < 128 && (c); s += 1) { \
-    sched_yield(); \
-  } \
-  pthread_mutex_lock(&pool_lock); \
-  while (c) { \
-    pthread_cond_wait(&cv, &pool_lock); \
-  } \
+// Enter and leave with pool_lock held. The first finisher closes admission;
+// the last releases the turn, so only the claim cursor needs atomics.
+static void pool_run(u32 w, Term* stk) {
+  u32 rows = pool_rows, step = pool_step;
+  pool_busy += 1;
   pthread_mutex_unlock(&pool_lock);
-
-static u32 pool_step(u32 rows) {
-  u32 per = rows * CUBE_T / (32 * pool_size);
-  return CUBE_T >> (31 - clz(per < LINE ? per | 1 : LINE));
-}
-
-static u32 pool_rows(Env e, DEV Term* stk) {
-  u32 n = 0;
+  Env e = { CORPUS, ALC[w] };
   for (;;) {
-    u32 c    = a32_add(&pool_row, 1);
-    u32 r    = c & 32767;
-    u32 rows = c >> 15 & 255;
-    u32 step = c >> 23 & 1 ? 1 : pool_step(rows);
+    u32 r = a32_add(&pool_row, 1);
     if (r >= rows * step) {
-      if (n != 0 && a32_sub_rel(&pool_done, n) == n) {
-        pthread_mutex_lock(&pool_lock);
-        pthread_cond_signal(&pool_join);
-        pthread_mutex_unlock(&pool_lock);
-      }
-      return c >> 24;
+      break;
     }
-    a32_acq(&pool_row);
-    if (c >> 23 & 1) {
+    if (step == 1) {
       row_grow(e, stk, r * CUBE_T, 1, CUBE_T, rows);
     } else {
-      u32 row = r / step * CUBE_T;
-      for (u32 rg = row + r % step; rg < row + CUBE_T; rg += step) {
+      POOL_RINGS(r, step) {
         u32 put0 = a32_load(ring_put(e.mem, rg));
         while (*ring_get(e.mem, rg) != put0) {
           monk_step(e, stk, rg, put0, rg, 0, NULL);
         }
       }
     }
-    n += 1;
   }
+  pthread_mutex_lock(&pool_lock);
+  pool_width = 0;
+  pool_busy -= 1;
 }
 
 static void* pool_work(void* arg) {
-  Term* stk  = pool_stack();
-  u32   seen = 0;
+  Term* stk = pool_stack();
+  pthread_mutex_lock(&pool_lock);
   for (;;) {
-    POOL_WAIT(a32_load(&pool_row) >> 24 == seen, pool_wake)
-    seen = pool_rows((Env){ CORPUS, ALC[(uintptr_t)arg] }, stk);
-  }
-}
-
-OUTLINE void pool_open(void) {
-  static bool up;
-  if (up) {
-    return;
-  }
-  up = true;
-  for (u32 w = 1; w < pool_size; w += 1) {
-    pthread_t tid;
-    if (pthread_create(&tid, NULL, pool_work, (void*)(uintptr_t)w)) {
-      err_fail("pthread_create");
+    while (pool_busy >= pool_width) {
+      pthread_cond_wait(&pool_wake, &pool_lock);
+    }
+    pool_run((uintptr_t)arg, stk);
+    if (!pool_busy) {
+      pthread_cond_signal(&pool_join);
     }
   }
 }
@@ -4821,16 +4797,43 @@ static long cpu_count(void) {
 }
 
 OUTLINE void pool_turn(bool grow, u32 rows) {
-  static u32 turn;
-  u32 n = rows < CUBE_G ? rows : CUBE_G;
-  turn += 1;
-  a32_store(&pool_done, grow ? n : n * pool_step(n));
+  static u32 up = 1;
+  pool_rows = rows < CUBE_G ? rows : CUBE_G;
+  u32 per = pool_rows * CUBE_T / (32 * pool_size);
+  pool_step = grow ? 1 : CUBE_T >> (31 - clz(per < LINE ? per | 1 : LINE));
+  u32 k = 0;
+  for (u32 r = 0; r < pool_rows * pool_step && k < pool_size; r += 1) {
+    POOL_RINGS(r, pool_step) {
+      if (*ring_get(CORPUS, rg) != *ring_put(CORPUS, rg)) {
+        k += 1;
+        break;
+      }
+    }
+  }
+  if (!k) {
+    return;
+  }
+  a32_store(&pool_row, 0);
   pthread_mutex_lock(&pool_lock);
-  a32_store_rel(&pool_row, turn << 24 | grow << 23 | n << 15);
-  pthread_cond_broadcast(&pool_wake);
+  pool_width = k;
+  if (k == pool_size && k == up) {
+    pthread_cond_broadcast(&pool_wake);
+  } else {
+    for (u32 w = 1; w < k && w < up; w += 1) {
+      pthread_cond_signal(&pool_wake);
+    }
+    for (; up < k; up += 1) {
+      pthread_t tid;
+      if (pthread_create(&tid, NULL, pool_work, (void*)(uintptr_t)up)) {
+        err_fail("pthread_create");
+      }
+    }
+  }
+  pool_run(0, io_stk);
+  while (pool_busy) {
+    pthread_cond_wait(&pool_join, &pool_lock);
+  }
   pthread_mutex_unlock(&pool_lock);
-  pool_rows((Env){ CORPUS, ALC[0] }, io_stk);
-  POOL_WAIT(a32_load_acq(&pool_done) != 0, pool_join)
 }
 
 // Gpu
@@ -5316,7 +5319,6 @@ OUTLINE Term corpus_eval(u64* H, Term t) {
     u64 tl = task_tail(t);
     if ((u32)H[tl + 1] != 0) {
       task_deal(H, t, 0, 0, NULL);
-      pool_open();
       cube_run(H, false);
       break;
     }

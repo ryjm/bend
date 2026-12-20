@@ -152,9 +152,9 @@ A parallel call promises the compiler two things:
 
 Since Bend is pure and affine, the first point always holds. The second is yours
 to keep: if one call finishes before the other, the speedup will be sub-ideal.
-Bend's current scheduler is a contention-free, binary fork-join machine: every
-task is handed to a core exactly once and never moved afterwards. That makes it
-fast and GPU-friendly, but you must keep the workload balanced.
+Bend hands each task to a core once and never moves it afterwards. On the CPU
+the caller takes part, and the pool wakes helpers only for additional work.
+Keep the workload balanced so the cores finish together.
 
 A `!` after a function name marks a parallel call: `pow2!(20n)` hands that call,
 and every parallel call inside it, to the GPU. When compiled to a native
